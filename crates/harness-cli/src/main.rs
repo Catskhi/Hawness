@@ -1,6 +1,8 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use hawness_core::{EventKind, EventStore, NewEvent};
+use hawness_core::{
+    EventKind, EventStore, NewEvent, NewVerificationRun, ProofState, VerificationStatus,
+};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -37,6 +39,34 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
+    Verify {
+        #[command(subcommand)]
+        command: VerifyCommand,
+    },
+    Proof {
+        #[arg(long)]
+        task: Option<Uuid>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum VerifyCommand {
+    Record {
+        #[arg(long)]
+        command: String,
+        #[arg(long, value_enum)]
+        status: StatusArg,
+        #[arg(long)]
+        exit_code: Option<i32>,
+        #[arg(long)]
+        duration_ms: Option<u64>,
+        #[arg(long, default_value = "")]
+        summary: String,
+        #[arg(long)]
+        task: Option<Uuid>,
+    },
 }
 
 #[derive(Debug, Clone, ValueEnum)]
@@ -70,6 +100,25 @@ impl From<KindArg> for EventKind {
             KindArg::Error => Self::Error,
             KindArg::Blocker => Self::Blocker,
             KindArg::FinalSummary => Self::FinalSummary,
+        }
+    }
+}
+
+#[derive(Debug, Clone, ValueEnum)]
+enum StatusArg {
+    Passed,
+    Failed,
+    Skipped,
+    Unknown,
+}
+
+impl From<StatusArg> for VerificationStatus {
+    fn from(value: StatusArg) -> Self {
+        match value {
+            StatusArg::Passed => Self::Passed,
+            StatusArg::Failed => Self::Failed,
+            StatusArg::Skipped => Self::Skipped,
+            StatusArg::Unknown => Self::Unknown,
         }
     }
 }
@@ -140,7 +189,75 @@ fn main() -> Result<()> {
                 println!("  {}", hit.snippet.replace('\n', " "));
             }
         }
+        Command::Verify { command } => match command {
+            VerifyCommand::Record {
+                command,
+                status,
+                exit_code,
+                duration_ms,
+                summary,
+                task,
+            } => {
+                let run = store.record_verification_run(NewVerificationRun {
+                    task_id: task
+                        .or(store.latest_task_id()?)
+                        .or_else(|| Some(Uuid::new_v4())),
+                    command,
+                    status: status.into(),
+                    exit_code,
+                    duration_ms,
+                    summary,
+                })?;
+
+                println!("recorded verification {} {}", run.status, run.id);
+                if let Some(task_id) = run.task_id {
+                    println!("task {}", task_id);
+                }
+            }
+        },
+        Command::Proof { task, limit } => {
+            let proof = store.proof_state(task, limit)?;
+            print_proof_state(&proof);
+        }
     }
 
     Ok(())
+}
+
+fn print_proof_state(proof: &ProofState) {
+    println!("proof state");
+    match proof.task_id {
+        Some(task_id) => println!("task: {}", task_id),
+        None => println!("task: none"),
+    }
+
+    println!(
+        "counts: {} passed, {} failed, {} skipped, {} unknown",
+        proof.passed, proof.failed, proof.skipped, proof.unknown
+    );
+
+    if proof.runs.is_empty() {
+        println!("status: no verification recorded");
+        return;
+    }
+
+    println!("runs:");
+    for run in &proof.runs {
+        let exit_code = run
+            .exit_code
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "no-exit".to_string());
+        println!("- {} ({}) {}", run.command, exit_code, run.status);
+        if !run.summary.is_empty() {
+            println!("  {}", run.summary.replace('\n', " "));
+        }
+    }
+
+    if proof.failed > 0 {
+        println!("status: failing verification present");
+    } else if proof.passed > 0 {
+        println!("status: passing verification present");
+    } else {
+        println!("status: no passing verification");
+    }
 }
