@@ -223,7 +223,11 @@ mod tests {
         let store = test_store();
 
         store
-            .record(new_event(EventKind::Decision, "Native first", "MCP bridge later"))
+            .record(new_event(
+                EventKind::Decision,
+                "Native first",
+                "MCP bridge later",
+            ))
             .expect("record event");
 
         let events = store.recent(10).expect("read recent events");
@@ -264,6 +268,9 @@ mod tests {
             })
             .expect("record event");
 
-        assert_eq!(store.latest_task_id().expect("latest task id"), Some(task_id));
+        assert_eq!(
+            store.latest_task_id().expect("latest task id"),
+            Some(task_id)
+        );
     }
 }

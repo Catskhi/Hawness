@@ -89,7 +89,9 @@ fn main() -> Result<()> {
             task,
         } => {
             let event = store.record(NewEvent {
-                task_id: task.or(store.latest_task_id()?).or_else(|| Some(Uuid::new_v4())),
+                task_id: task
+                    .or(store.latest_task_id()?)
+                    .or_else(|| Some(Uuid::new_v4())),
                 kind: kind.into(),
                 title,
                 body,
