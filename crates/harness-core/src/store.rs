@@ -1,7 +1,7 @@
 use crate::{Event, EventKind, NewEvent, SearchHit};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, types::Type, Connection, OptionalExtension};
 use std::{path::Path, str::FromStr};
 use uuid::Uuid;
 
@@ -113,6 +113,7 @@ impl EventStore {
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let fts_query = escape_fts_query(query);
         let mut stmt = self.conn.prepare(
             r#"
             SELECT e.id, e.task_id, e.kind, e.title, e.body, e.metadata, e.created_at,
@@ -126,7 +127,7 @@ impl EventStore {
         )?;
 
         let hits = stmt
-            .query_map(params![query, limit as i64], |row| {
+            .query_map(params![fts_query, limit as i64], |row| {
                 Ok(SearchHit {
                     event: Self::row_to_event(row)?,
                     snippet: row.get(7)?,
@@ -170,7 +171,7 @@ impl EventStore {
             task_id: task_id
                 .map(|value| Uuid::parse_str(&value).map_err(from_error))
                 .transpose()?,
-            kind: EventKind::from_str(&kind).map_err(from_error)?,
+            kind: parse_event_kind(&kind)?,
             title: row.get(3)?,
             body: row.get(4)?,
             metadata: serde_json::from_str(&metadata).map_err(from_error)?,
@@ -182,5 +183,87 @@ impl EventStore {
 }
 
 fn from_error(error: impl std::error::Error + Send + Sync + 'static) -> rusqlite::Error {
-    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+    rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error))
+}
+
+fn parse_event_kind(kind: &str) -> rusqlite::Result<EventKind> {
+    EventKind::from_str(kind).map_err(|error| {
+        let error = std::io::Error::new(std::io::ErrorKind::InvalidData, error);
+        from_error(error)
+    })
+}
+
+fn escape_fts_query(query: &str) -> String {
+    let escaped = query.replace('"', "\"\"");
+    format!("\"{escaped}\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn test_store() -> EventStore {
+        let path = std::env::temp_dir().join(format!("hawness-{}.db", Uuid::new_v4()));
+        EventStore::open(path).expect("open test store")
+    }
+
+    fn new_event(kind: EventKind, title: &str, body: &str) -> NewEvent {
+        NewEvent {
+            task_id: None,
+            kind,
+            title: title.to_string(),
+            body: body.to_string(),
+            metadata: json!({}),
+        }
+    }
+
+    #[test]
+    fn records_and_reads_recent_events() {
+        let store = test_store();
+
+        store
+            .record(new_event(EventKind::Decision, "Native first", "MCP bridge later"))
+            .expect("record event");
+
+        let events = store.recent(10).expect("read recent events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::Decision);
+        assert_eq!(events[0].title, "Native first");
+    }
+
+    #[test]
+    fn searches_events_with_fts() {
+        let store = test_store();
+
+        store
+            .record(new_event(
+                EventKind::Decision,
+                "Verification first",
+                "Proof state should explain which command validates change",
+            ))
+            .expect("record event");
+
+        let hits = store.search("Proof state", 10).expect("search events");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].event.kind, EventKind::Decision);
+    }
+
+    #[test]
+    fn returns_latest_task_id() {
+        let store = test_store();
+        let task_id = Uuid::new_v4();
+
+        store
+            .record(NewEvent {
+                task_id: Some(task_id),
+                kind: EventKind::UserRequest,
+                title: "Build Hawness".to_string(),
+                body: String::new(),
+                metadata: json!({}),
+            })
+            .expect("record event");
+
+        assert_eq!(store.latest_task_id().expect("latest task id"), Some(task_id));
+    }
 }
