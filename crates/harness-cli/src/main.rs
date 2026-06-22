@@ -71,6 +71,10 @@ enum VerifyCommand {
         summary: String,
         #[arg(long)]
         task: Option<Uuid>,
+        #[arg(long)]
+        patch: Option<Uuid>,
+        #[arg(long)]
+        latest_patch: bool,
     },
 }
 
@@ -239,17 +243,39 @@ fn main() -> Result<()> {
                 duration_ms,
                 summary,
                 task,
+                patch,
+                latest_patch,
             } => {
+                if patch.is_some() && latest_patch {
+                    anyhow::bail!("use --patch or --latest-patch, not both");
+                }
+
+                let task_id = task
+                    .or(store.latest_task_id()?)
+                    .or_else(|| Some(Uuid::new_v4()));
                 let run = store.record_verification_run(NewVerificationRun {
-                    task_id: task
-                        .or(store.latest_task_id()?)
-                        .or_else(|| Some(Uuid::new_v4())),
+                    task_id,
                     command,
                     status: status.into(),
                     exit_code,
                     duration_ms,
                     summary,
                 })?;
+
+                let patch_id = if latest_patch {
+                    Some(
+                        store
+                            .latest_patch_id(task_id)?
+                            .context("no latest patch found to link verification")?,
+                    )
+                } else {
+                    patch
+                };
+
+                if let Some(patch_id) = patch_id {
+                    store.link_patch_verification(patch_id, run.id)?;
+                    println!("linked patch {}", patch_id);
+                }
 
                 println!("recorded verification {} {}", run.status, run.id);
                 if let Some(task_id) = run.task_id {

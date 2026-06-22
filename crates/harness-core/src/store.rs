@@ -177,6 +177,41 @@ impl EventStore {
         Ok(patch)
     }
 
+    pub fn latest_patch_id(&self, task_id: Option<Uuid>) -> Result<Option<Uuid>> {
+        let patch_id = if let Some(task_id) = task_id {
+            self.conn
+                .query_row(
+                    r#"
+                    SELECT id
+                    FROM patches
+                    WHERE task_id = ?1
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    "#,
+                    [task_id.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+        } else {
+            self.conn
+                .query_row(
+                    r#"
+                    SELECT id
+                    FROM patches
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    "#,
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+        };
+
+        patch_id
+            .map(|value| Uuid::parse_str(&value).context("invalid patch_id in database"))
+            .transpose()
+    }
+
     pub fn link_patch_verification(&self, patch_id: Uuid, verification_id: Uuid) -> Result<()> {
         self.conn.execute(
             r#"
@@ -767,5 +802,31 @@ mod tests {
         store
             .link_patch_verification(patch.id, run.id)
             .expect("link patch verification again");
+    }
+
+    #[test]
+    fn latest_patch_id_respects_task_filter() {
+        let store = test_store();
+        let task_a = Uuid::new_v4();
+        let task_b = Uuid::new_v4();
+        let patch_a = store
+            .record_patch(new_patch(Some(task_a), "task a patch"))
+            .expect("record task a patch");
+        let patch_b = store
+            .record_patch(new_patch(Some(task_b), "task b patch"))
+            .expect("record task b patch");
+
+        assert_eq!(
+            store.latest_patch_id(Some(task_a)).expect("latest patch"),
+            Some(patch_a.id)
+        );
+        assert_eq!(
+            store.latest_patch_id(Some(task_b)).expect("latest patch"),
+            Some(patch_b.id)
+        );
+        assert!(store
+            .latest_patch_id(Some(Uuid::new_v4()))
+            .expect("latest patch")
+            .is_none());
     }
 }
