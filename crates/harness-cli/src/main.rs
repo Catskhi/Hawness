@@ -1,7 +1,8 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use hawness_core::{
-    EventKind, EventStore, NewEvent, NewVerificationRun, ProofState, VerificationStatus,
+    EventKind, EventStore, NewEvent, NewPatch, NewPatchFile, NewVerificationRun, PatchRecord,
+    ProofState, VerificationStatus,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -43,6 +44,10 @@ enum Command {
         #[command(subcommand)]
         command: VerifyCommand,
     },
+    Patch {
+        #[command(subcommand)]
+        command: PatchCommand,
+    },
     Proof {
         #[arg(long)]
         task: Option<Uuid>,
@@ -66,6 +71,35 @@ enum VerifyCommand {
         summary: String,
         #[arg(long)]
         task: Option<Uuid>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PatchCommand {
+    Record {
+        #[arg(long)]
+        summary: String,
+        #[arg(long, default_value = "")]
+        diff_stat: String,
+        #[arg(long = "file")]
+        files: Vec<String>,
+        #[arg(long)]
+        task: Option<Uuid>,
+    },
+    List {
+        #[arg(long)]
+        task: Option<Uuid>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    Show {
+        id: Uuid,
+    },
+    LinkVerification {
+        #[arg(long)]
+        patch: Uuid,
+        #[arg(long)]
+        verification: Uuid,
     },
 }
 
@@ -215,6 +249,54 @@ fn main() -> Result<()> {
                 }
             }
         },
+        Command::Patch { command } => match command {
+            PatchCommand::Record {
+                summary,
+                diff_stat,
+                files,
+                task,
+            } => {
+                let patch = store.record_patch(NewPatch {
+                    task_id: task
+                        .or(store.latest_task_id()?)
+                        .or_else(|| Some(Uuid::new_v4())),
+                    summary,
+                    diff_stat,
+                    files: parse_patch_files(files)?,
+                })?;
+
+                println!("recorded patch {}", patch.id);
+                if let Some(task_id) = patch.task_id {
+                    println!("task {}", task_id);
+                }
+            }
+            PatchCommand::List { task, limit } => {
+                let patches = store.latest_patches(task, limit)?;
+                if patches.is_empty() {
+                    println!("no patches recorded");
+                    return Ok(());
+                }
+
+                println!("patches");
+                for patch in patches {
+                    print_patch_summary(&patch);
+                }
+            }
+            PatchCommand::Show { id } => {
+                let Some(patch) = store.patch(id)? else {
+                    println!("patch not found");
+                    return Ok(());
+                };
+                print_patch(&patch);
+            }
+            PatchCommand::LinkVerification {
+                patch,
+                verification,
+            } => {
+                store.link_patch_verification(patch, verification)?;
+                println!("linked patch {} to verification {}", patch, verification);
+            }
+        },
         Command::Proof { task, limit } => {
             let proof = store.proof_state(task, limit)?;
             print_proof_state(&proof);
@@ -222,6 +304,59 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn parse_patch_files(files: Vec<String>) -> Result<Vec<NewPatchFile>> {
+    files
+        .into_iter()
+        .map(|value| {
+            let mut parts = value.rsplitn(3, ':');
+            let deletions = parts
+                .next()
+                .context("patch file must use path:additions:deletions")?
+                .parse::<u64>()
+                .context("invalid patch file deletions")?;
+            let additions = parts
+                .next()
+                .context("patch file must use path:additions:deletions")?
+                .parse::<u64>()
+                .context("invalid patch file additions")?;
+            let path = parts
+                .next()
+                .context("patch file must use path:additions:deletions")?
+                .to_string();
+
+            Ok(NewPatchFile {
+                path,
+                additions,
+                deletions,
+            })
+        })
+        .collect()
+}
+
+fn print_patch_summary(patch: &PatchRecord) {
+    let task = patch
+        .task_id
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "no-task".to_string());
+    println!("- {} [{}] {}", patch.id, task, patch.summary);
+}
+
+fn print_patch(patch: &PatchRecord) {
+    print_patch_summary(patch);
+    if !patch.diff_stat.is_empty() {
+        println!("  {}", patch.diff_stat.replace('\n', " "));
+    }
+    if !patch.files.is_empty() {
+        println!("  files:");
+        for file in &patch.files {
+            println!(
+                "  - {} (+{}, -{})",
+                file.path, file.additions, file.deletions
+            );
+        }
+    }
 }
 
 fn print_proof_state(proof: &ProofState) {

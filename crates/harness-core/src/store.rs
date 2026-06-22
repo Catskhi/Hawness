@@ -1,7 +1,7 @@
 use crate::migration::run_migrations;
 use crate::{
-    Event, EventKind, NewEvent, NewVerificationRun, ProofState, SearchHit, VerificationRun,
-    VerificationStatus,
+    Event, EventKind, NewEvent, NewPatch, NewVerificationRun, PatchFile, PatchRecord, ProofState,
+    SearchHit, VerificationRun, VerificationStatus,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -31,6 +31,162 @@ impl EventStore {
 
     pub fn record(&self, new_event: NewEvent) -> Result<Event> {
         self.insert_event(new_event)
+    }
+
+    pub fn record_patch(&self, new_patch: NewPatch) -> Result<PatchRecord> {
+        let patch = PatchRecord {
+            id: Uuid::new_v4(),
+            task_id: new_patch.task_id,
+            summary: new_patch.summary,
+            diff_stat: new_patch.diff_stat,
+            files: new_patch
+                .files
+                .into_iter()
+                .map(|file| PatchFile {
+                    path: file.path,
+                    additions: file.additions,
+                    deletions: file.deletions,
+                })
+                .collect(),
+            created_at: Utc::now(),
+        };
+
+        self.conn.execute(
+            r#"
+            INSERT INTO patches (id, task_id, summary, diff_stat, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            "#,
+            params![
+                patch.id.to_string(),
+                patch.task_id.map(|id| id.to_string()),
+                &patch.summary,
+                &patch.diff_stat,
+                patch.created_at.to_rfc3339(),
+            ],
+        )?;
+
+        for file in &patch.files {
+            self.conn.execute(
+                r#"
+                INSERT INTO patch_files (patch_id, path, additions, deletions)
+                VALUES (?1, ?2, ?3, ?4)
+                "#,
+                params![
+                    patch.id.to_string(),
+                    &file.path,
+                    file.additions as i64,
+                    file.deletions as i64,
+                ],
+            )?;
+        }
+
+        let files_text = patch
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.conn.execute(
+            r#"
+            INSERT INTO patches_fts (patch_id, summary, diff_stat, files)
+            VALUES (?1, ?2, ?3, ?4)
+            "#,
+            params![
+                patch.id.to_string(),
+                &patch.summary,
+                &patch.diff_stat,
+                files_text,
+            ],
+        )?;
+
+        self.insert_event(NewEvent {
+            task_id: patch.task_id,
+            kind: EventKind::PatchApplied,
+            title: patch.summary.clone(),
+            body: patch.diff_stat.clone(),
+            metadata: serde_json::json!({
+                "patch_id": patch.id,
+                "files": patch.files,
+            }),
+        })?;
+
+        Ok(patch)
+    }
+
+    pub fn latest_patches(&self, task_id: Option<Uuid>, limit: usize) -> Result<Vec<PatchRecord>> {
+        let rows = if let Some(task_id) = task_id {
+            let mut stmt = self.conn.prepare(
+                r#"
+                SELECT id, task_id, summary, diff_stat, created_at
+                FROM patches
+                WHERE task_id = ?1
+                ORDER BY created_at DESC
+                LIMIT ?2
+                "#,
+            )?;
+
+            let patches = stmt
+                .query_map(
+                    params![task_id.to_string(), limit as i64],
+                    Self::row_to_patch,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            patches
+        } else {
+            let mut stmt = self.conn.prepare(
+                r#"
+                SELECT id, task_id, summary, diff_stat, created_at
+                FROM patches
+                ORDER BY created_at DESC
+                LIMIT ?1
+                "#,
+            )?;
+
+            let patches = stmt
+                .query_map([limit as i64], Self::row_to_patch)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            patches
+        };
+
+        rows.into_iter()
+            .map(|mut patch| {
+                patch.files = self.patch_files(patch.id)?;
+                Ok(patch)
+            })
+            .collect()
+    }
+
+    pub fn patch(&self, patch_id: Uuid) -> Result<Option<PatchRecord>> {
+        let mut patch = self
+            .conn
+            .query_row(
+                r#"
+                SELECT id, task_id, summary, diff_stat, created_at
+                FROM patches
+                WHERE id = ?1
+                "#,
+                [patch_id.to_string()],
+                Self::row_to_patch,
+            )
+            .optional()?;
+
+        if let Some(patch) = &mut patch {
+            patch.files = self.patch_files(patch.id)?;
+        }
+
+        Ok(patch)
+    }
+
+    pub fn link_patch_verification(&self, patch_id: Uuid, verification_id: Uuid) -> Result<()> {
+        self.conn.execute(
+            r#"
+            INSERT OR IGNORE INTO patch_verifications (patch_id, verification_id)
+            VALUES (?1, ?2)
+            "#,
+            params![patch_id.to_string(), verification_id.to_string()],
+        )?;
+
+        Ok(())
     }
 
     pub fn record_verification_run(&self, new_run: NewVerificationRun) -> Result<VerificationRun> {
@@ -285,6 +441,50 @@ impl EventStore {
                 .with_timezone(&Utc),
         })
     }
+
+    fn row_to_patch(row: &rusqlite::Row<'_>) -> rusqlite::Result<PatchRecord> {
+        let id: String = row.get(0)?;
+        let task_id: Option<String> = row.get(1)?;
+        let created_at: String = row.get(4)?;
+
+        Ok(PatchRecord {
+            id: Uuid::parse_str(&id).map_err(from_error)?,
+            task_id: task_id
+                .map(|value| Uuid::parse_str(&value).map_err(from_error))
+                .transpose()?,
+            summary: row.get(2)?,
+            diff_stat: row.get(3)?,
+            files: Vec::new(),
+            created_at: DateTime::parse_from_rfc3339(&created_at)
+                .map_err(from_error)?
+                .with_timezone(&Utc),
+        })
+    }
+
+    fn patch_files(&self, patch_id: Uuid) -> Result<Vec<PatchFile>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT path, additions, deletions
+            FROM patch_files
+            WHERE patch_id = ?1
+            ORDER BY path
+            "#,
+        )?;
+
+        let files = stmt
+            .query_map([patch_id.to_string()], |row| {
+                let additions: i64 = row.get(1)?;
+                let deletions: i64 = row.get(2)?;
+                Ok(PatchFile {
+                    path: row.get(0)?,
+                    additions: additions as u64,
+                    deletions: deletions as u64,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        Ok(files)
+    }
 }
 
 fn configure_connection(conn: &Connection) -> Result<()> {
@@ -337,6 +537,19 @@ mod tests {
             title: title.to_string(),
             body: body.to_string(),
             metadata: json!({}),
+        }
+    }
+
+    fn new_patch(task_id: Option<Uuid>, summary: &str) -> NewPatch {
+        NewPatch {
+            task_id,
+            summary: summary.to_string(),
+            diff_stat: "1 file changed, 10 insertions(+), 2 deletions(-)".to_string(),
+            files: vec![crate::NewPatchFile {
+                path: "crates/harness-core/src/store.rs".to_string(),
+                additions: 10,
+                deletions: 2,
+            }],
         }
     }
 
@@ -490,5 +703,69 @@ mod tests {
             .expect("task a runs");
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].command, "cargo check");
+    }
+
+    #[test]
+    fn records_patch_and_mirrors_timeline_event() {
+        let store = test_store();
+        let task_id = Uuid::new_v4();
+
+        let patch = store
+            .record_patch(new_patch(Some(task_id), "add patch ledger"))
+            .expect("record patch");
+
+        let patches = store
+            .latest_patches(Some(task_id), 10)
+            .expect("latest patches");
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].id, patch.id);
+        assert_eq!(patches[0].files.len(), 1);
+        assert_eq!(patches[0].files[0].additions, 10);
+
+        let events = store.recent(10).expect("recent events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::PatchApplied);
+    }
+
+    #[test]
+    fn patch_show_returns_files() {
+        let store = test_store();
+        let patch = store
+            .record_patch(new_patch(None, "track changed files"))
+            .expect("record patch");
+
+        let loaded = store
+            .patch(patch.id)
+            .expect("load patch")
+            .expect("patch exists");
+
+        assert_eq!(loaded.summary, "track changed files");
+        assert_eq!(loaded.files[0].path, "crates/harness-core/src/store.rs");
+    }
+
+    #[test]
+    fn patch_verification_link_is_idempotent() {
+        let store = test_store();
+        let task_id = Uuid::new_v4();
+        let patch = store
+            .record_patch(new_patch(Some(task_id), "link proof"))
+            .expect("record patch");
+        let run = store
+            .record_verification_run(NewVerificationRun {
+                task_id: Some(task_id),
+                command: "cargo test".to_string(),
+                status: VerificationStatus::Passed,
+                exit_code: Some(0),
+                duration_ms: None,
+                summary: String::new(),
+            })
+            .expect("record verification run");
+
+        store
+            .link_patch_verification(patch.id, run.id)
+            .expect("link patch verification");
+        store
+            .link_patch_verification(patch.id, run.id)
+            .expect("link patch verification again");
     }
 }
