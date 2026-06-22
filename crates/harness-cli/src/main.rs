@@ -1,10 +1,10 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use hawness_core::{
-    EventKind, EventStore, NewEvent, NewPatch, NewPatchFile, NewVerificationRun, PatchRecord,
-    ProofState, VerificationStatus,
+    parse_git_numstat, EventKind, EventStore, NewEvent, NewPatch, NewPatchFile, NewVerificationRun,
+    PatchRecord, ProofState, VerificationStatus,
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, process::Command as ProcessCommand};
 use uuid::Uuid;
 
 #[derive(Debug, Parser)]
@@ -83,6 +83,14 @@ enum PatchCommand {
         diff_stat: String,
         #[arg(long = "file")]
         files: Vec<String>,
+        #[arg(long)]
+        task: Option<Uuid>,
+    },
+    RecordGit {
+        #[arg(long)]
+        summary: String,
+        #[arg(long)]
+        staged: bool,
         #[arg(long)]
         task: Option<Uuid>,
     },
@@ -270,6 +278,23 @@ fn main() -> Result<()> {
                     println!("task {}", task_id);
                 }
             }
+            PatchCommand::RecordGit {
+                summary,
+                staged,
+                task,
+            } => {
+                let patch = store.record_patch(git_patch(
+                    summary,
+                    staged,
+                    task.or(store.latest_task_id()?)
+                        .or_else(|| Some(Uuid::new_v4())),
+                )?)?;
+
+                println!("recorded patch {}", patch.id);
+                if let Some(task_id) = patch.task_id {
+                    println!("task {}", task_id);
+                }
+            }
             PatchCommand::List { task, limit } => {
                 let patches = store.latest_patches(task, limit)?;
                 if patches.is_empty() {
@@ -333,6 +358,42 @@ fn parse_patch_files(files: Vec<String>) -> Result<Vec<NewPatchFile>> {
             })
         })
         .collect()
+}
+
+fn git_patch(summary: String, staged: bool, task_id: Option<Uuid>) -> Result<NewPatch> {
+    let diff_stat = git_diff_output(staged, "--stat")?;
+    let numstat = git_diff_output(staged, "--numstat")?;
+    let files = parse_git_numstat(&numstat).map_err(anyhow::Error::msg)?;
+
+    if files.is_empty() {
+        anyhow::bail!("no git diff changes to record");
+    }
+
+    Ok(NewPatch {
+        task_id,
+        summary,
+        diff_stat: diff_stat.trim().to_string(),
+        files,
+    })
+}
+
+fn git_diff_output(staged: bool, stat_arg: &str) -> Result<String> {
+    let mut command = ProcessCommand::new("git");
+    command.arg("diff");
+    if staged {
+        command.arg("--cached");
+    }
+    command.arg(stat_arg);
+
+    let output = command.output().context("failed to run git diff")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn print_patch_summary(patch: &PatchRecord) {
