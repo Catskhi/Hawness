@@ -104,3 +104,75 @@ impl ProofState {
         }
     }
 }
+
+/// Whether a recorded verification can be trusted as still valid for the
+/// latest patch — the basis for skipping a redundant re-run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProofFreshness {
+    /// A passing run exists and is newer than the latest patch — safe to skip.
+    FreshPass,
+    /// The newest run for the command is up to date but not passing.
+    Failing,
+    /// The newest run for the command predates the latest patch.
+    Stale,
+    /// No run has ever been recorded for the command.
+    NeverRun,
+}
+
+impl ProofFreshness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FreshPass => "fresh-pass",
+            Self::Failing => "failing",
+            Self::Stale => "stale",
+            Self::NeverRun => "never-run",
+        }
+    }
+}
+
+impl fmt::Display for ProofFreshness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProofCheck {
+    pub task_id: Option<Uuid>,
+    pub command: String,
+    pub freshness: ProofFreshness,
+    pub last_run: Option<VerificationRun>,
+    pub latest_patch_at: Option<DateTime<Utc>>,
+}
+
+impl ProofCheck {
+    pub fn evaluate(
+        task_id: Option<Uuid>,
+        command: String,
+        last_run: Option<VerificationRun>,
+        latest_patch_at: Option<DateTime<Utc>>,
+    ) -> Self {
+        let freshness = match &last_run {
+            None => ProofFreshness::NeverRun,
+            Some(run) => {
+                let stale = latest_patch_at.is_some_and(|patch_at| run.created_at < patch_at);
+                if stale {
+                    ProofFreshness::Stale
+                } else if run.status == VerificationStatus::Passed {
+                    ProofFreshness::FreshPass
+                } else {
+                    ProofFreshness::Failing
+                }
+            }
+        };
+
+        Self {
+            task_id,
+            command,
+            freshness,
+            last_run,
+            latest_patch_at,
+        }
+    }
+}

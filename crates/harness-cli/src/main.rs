@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use hawness_core::{
-    parse_git_numstat, EventKind, EventStore, NewEvent, NewPatch, NewPatchFile, NewVerificationRun,
-    PatchRecord, ProofState, VerificationStatus,
+    parse_git_numstat, BriefOptions, EventKind, EventStore, FileChangeStatus, FileCheck, FileStat,
+    NewEvent, NewPatch, NewPatchFile, NewVerificationRun, PatchRecord, ProofCheck, ProofFreshness,
+    ProofState, TokenUsage, VerificationStatus,
 };
 use std::{path::PathBuf, process::Command as ProcessCommand};
 use uuid::Uuid;
@@ -30,15 +31,29 @@ enum Command {
         body: String,
         #[arg(long)]
         task: Option<Uuid>,
+        #[arg(long)]
+        input_tokens: Option<u64>,
+        #[arg(long)]
+        output_tokens: Option<u64>,
+        /// File path this event concerns (recorded for `changed` lookups).
+        #[arg(long)]
+        path: Option<String>,
+        /// Content digest of the file (recorded for `changed` lookups).
+        #[arg(long)]
+        digest: Option<String>,
     },
     Flight {
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        #[arg(long)]
+        max_tokens: Option<usize>,
     },
     Search {
         query: String,
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        #[arg(long)]
+        max_tokens: Option<usize>,
     },
     Verify {
         #[command(subcommand)]
@@ -53,7 +68,51 @@ enum Command {
         task: Option<Uuid>,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Check whether the latest run for this exact command still proves the
+        /// latest patch. Exits non-zero unless the proof is a fresh pass.
+        #[arg(long)]
+        check: Option<String>,
     },
+    /// Build a compact, injectable context packet for the current task.
+    Brief {
+        #[arg(long)]
+        task: Option<Uuid>,
+        #[arg(long, value_enum, default_value_t = BriefFormat::Md)]
+        format: BriefFormat,
+        #[arg(long)]
+        max_tokens: Option<usize>,
+        #[arg(long, default_value_t = 5)]
+        patches: usize,
+        #[arg(long, default_value_t = 5)]
+        events: usize,
+        #[arg(long, default_value_t = 8)]
+        files: usize,
+    },
+    /// Rank files by edit activity across recorded patches.
+    Files {
+        #[arg(long)]
+        task: Option<Uuid>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Aggregate token spend recorded in event metadata.
+    Tokens {
+        #[arg(long)]
+        task: Option<Uuid>,
+    },
+    /// Has a file changed since its last recorded read? Exits non-zero unless
+    /// the supplied digest matches (i.e. unless re-reading can be skipped).
+    Changed {
+        path: String,
+        #[arg(long)]
+        digest: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, ValueEnum)]
+enum BriefFormat {
+    Md,
+    Json,
 }
 
 #[derive(Debug, Subcommand)]
@@ -182,6 +241,10 @@ fn main() -> Result<()> {
             title,
             body,
             task,
+            input_tokens,
+            output_tokens,
+            path,
+            digest,
         } => {
             let event = store.record(NewEvent {
                 task_id: task
@@ -190,7 +253,7 @@ fn main() -> Result<()> {
                 kind: kind.into(),
                 title,
                 body,
-                metadata: serde_json::json!({}),
+                metadata: build_metadata(input_tokens, output_tokens, path, digest),
             })?;
 
             println!("recorded {} {}", event.kind, event.id);
@@ -198,41 +261,88 @@ fn main() -> Result<()> {
                 println!("task {}", task_id);
             }
         }
-        Command::Flight { limit } => {
+        Command::Flight { limit, max_tokens } => {
             let events = store.recent(limit)?;
             if events.is_empty() {
                 println!("no events recorded");
                 return Ok(());
             }
 
+            // Build blocks newest-first so the budget keeps the most recent.
+            let blocks: Vec<String> = events
+                .iter()
+                .map(|event| {
+                    let task = event
+                        .task_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_else(|| "no-task".to_string());
+                    let mut block = format!(
+                        "- {} [{}] {}: {}",
+                        event.created_at.to_rfc3339(),
+                        task,
+                        event.kind,
+                        event.title
+                    );
+                    if !event.body.is_empty() {
+                        block.push_str(&format!("\n  {}", event.body.replace('\n', " ")));
+                    }
+                    block
+                })
+                .collect();
+
+            let (kept, truncated) = trim_to_budget(blocks, max_tokens);
             println!("recent flight events");
-            for event in events.into_iter().rev() {
-                let task = event
-                    .task_id
-                    .map(|id| id.to_string())
-                    .unwrap_or_else(|| "no-task".to_string());
-                println!(
-                    "- {} [{}] {}: {}",
-                    event.created_at.to_rfc3339(),
-                    task,
-                    event.kind,
-                    event.title
-                );
-                if !event.body.is_empty() {
-                    println!("  {}", event.body.replace('\n', " "));
-                }
+            if truncated {
+                println!("(older events truncated to fit token budget)");
+            }
+            for block in kept.into_iter().rev() {
+                println!("{block}");
             }
         }
-        Command::Search { query, limit } => {
-            let hits = store.search(&query, limit)?;
-            if hits.is_empty() {
+        Command::Search {
+            query,
+            limit,
+            max_tokens,
+        } => {
+            let mut blocks: Vec<String> = Vec::new();
+            for hit in store.search(&query, limit)? {
+                blocks.push(format!(
+                    "[event] {} {}: {}\n  {}",
+                    hit.event.kind,
+                    hit.event.id,
+                    hit.event.title,
+                    hit.snippet.replace('\n', " ")
+                ));
+            }
+            for (patch, snippet) in store.search_patches(&query, limit)? {
+                blocks.push(format!(
+                    "[patch] {}: {}\n  {}",
+                    patch.id,
+                    patch.summary,
+                    snippet.replace('\n', " ")
+                ));
+            }
+            for (run, snippet) in store.search_verifications(&query, limit)? {
+                blocks.push(format!(
+                    "[verify] {} {}: {}\n  {}",
+                    run.status,
+                    run.id,
+                    run.command,
+                    snippet.replace('\n', " ")
+                ));
+            }
+
+            if blocks.is_empty() {
                 println!("no matches");
                 return Ok(());
             }
 
-            for hit in hits {
-                println!("- {} {}: {}", hit.event.kind, hit.event.id, hit.event.title);
-                println!("  {}", hit.snippet.replace('\n', " "));
+            let (kept, truncated) = trim_to_budget(blocks, max_tokens);
+            for block in kept {
+                println!("{block}");
+            }
+            if truncated {
+                println!("(matches truncated to fit token budget)");
             }
         }
         Command::Verify { command } => match command {
@@ -348,13 +458,110 @@ fn main() -> Result<()> {
                 println!("linked patch {} to verification {}", patch, verification);
             }
         },
-        Command::Proof { task, limit } => {
-            let proof = store.proof_state(task, limit)?;
-            print_proof_state(&proof);
+        Command::Proof { task, limit, check } => {
+            if let Some(command) = check {
+                let result = store.proof_check(task, &command)?;
+                print_proof_check(&result);
+                if result.freshness != ProofFreshness::FreshPass {
+                    std::process::exit(1);
+                }
+            } else {
+                let proof = store.proof_state(task, limit)?;
+                print_proof_state(&proof);
+            }
+        }
+        Command::Brief {
+            task,
+            format,
+            max_tokens,
+            patches,
+            events,
+            files,
+        } => {
+            let brief = store.build_brief(
+                task,
+                BriefOptions {
+                    patch_limit: patches,
+                    event_limit: events,
+                    file_limit: files,
+                    ..BriefOptions::default()
+                },
+            )?;
+            match format {
+                BriefFormat::Md => println!("{}", brief.to_markdown(max_tokens)),
+                BriefFormat::Json => println!("{}", serde_json::to_string_pretty(&brief)?),
+            }
+        }
+        Command::Files { task, limit } => {
+            let stats = store.file_heatmap(task, limit)?;
+            if stats.is_empty() {
+                println!("no files recorded");
+                return Ok(());
+            }
+
+            println!("file heatmap");
+            for stat in stats {
+                print_file_stat(&stat);
+            }
+        }
+        Command::Tokens { task } => {
+            let usage = store.token_usage(task)?;
+            print_token_usage(&usage);
+        }
+        Command::Changed { path, digest } => {
+            let check = store.check_file_change(&path, digest.as_deref())?;
+            print_file_check(&check);
+            if check.status != FileChangeStatus::Unchanged {
+                std::process::exit(1);
+            }
         }
     }
 
     Ok(())
+}
+
+fn build_metadata(
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    path: Option<String>,
+    digest: Option<String>,
+) -> serde_json::Value {
+    let mut metadata = serde_json::Map::new();
+    if input_tokens.is_some() || output_tokens.is_some() {
+        metadata.insert(
+            "tokens".to_string(),
+            serde_json::json!({
+                "input": input_tokens.unwrap_or(0),
+                "output": output_tokens.unwrap_or(0),
+            }),
+        );
+    }
+    if let Some(path) = path {
+        metadata.insert("path".to_string(), serde_json::json!(path));
+    }
+    if let Some(digest) = digest {
+        metadata.insert("digest".to_string(), serde_json::json!(digest));
+    }
+    serde_json::Value::Object(metadata)
+}
+
+/// Keep blocks (in priority order) while their estimated tokens fit `budget`.
+fn trim_to_budget(blocks: Vec<String>, max_tokens: Option<usize>) -> (Vec<String>, bool) {
+    let Some(budget) = max_tokens else {
+        return (blocks, false);
+    };
+
+    let mut used = 0;
+    let mut kept = Vec::new();
+    for block in blocks {
+        let cost = hawness_core::estimate_tokens(&block);
+        if used + cost > budget {
+            return (kept, true);
+        }
+        used += cost;
+        kept.push(block);
+    }
+    (kept, false)
 }
 
 fn parse_patch_files(files: Vec<String>) -> Result<Vec<NewPatchFile>> {
@@ -444,6 +651,88 @@ fn print_patch(patch: &PatchRecord) {
             );
         }
     }
+}
+
+fn print_token_usage(usage: &TokenUsage) {
+    println!("token usage");
+    match usage.task_id {
+        Some(task_id) => println!("task: {}", task_id),
+        None => println!("task: none"),
+    }
+    println!(
+        "total: {} input, {} output, {} combined",
+        usage.input,
+        usage.output,
+        usage.input + usage.output
+    );
+
+    if usage.by_kind.is_empty() {
+        println!("no token metadata recorded");
+        return;
+    }
+
+    println!("by kind:");
+    for kind in &usage.by_kind {
+        println!(
+            "- {}: {} input, {} output",
+            kind.kind, kind.input, kind.output
+        );
+    }
+}
+
+fn print_file_check(check: &FileCheck) {
+    println!("file change: {}", check.path);
+    println!("status: {}", check.status);
+    if let Some(digest) = &check.last_digest {
+        println!("last digest: {}", digest);
+    }
+    if let Some(read_at) = check.last_read_at {
+        println!("last read at: {}", read_at.to_rfc3339());
+    }
+
+    let advice = match check.status {
+        FileChangeStatus::Unchanged => "unchanged since last read — safe to skip",
+        FileChangeStatus::Changed => "changed since last read — re-read",
+        FileChangeStatus::NeverRead => "never read — read it",
+        FileChangeStatus::Unknown => "pass --digest to confirm; re-read if unsure",
+    };
+    println!("advice: {advice}");
+}
+
+fn print_file_stat(stat: &FileStat) {
+    println!(
+        "- {} ({} edits, +{}/-{})",
+        stat.path, stat.edits, stat.additions, stat.deletions
+    );
+}
+
+fn print_proof_check(check: &ProofCheck) {
+    println!("proof check: {}", check.command);
+    match check.task_id {
+        Some(task_id) => println!("task: {}", task_id),
+        None => println!("task: none"),
+    }
+    println!("freshness: {}", check.freshness);
+
+    match &check.last_run {
+        Some(run) => println!(
+            "last run: {} at {}",
+            run.status,
+            run.created_at.to_rfc3339()
+        ),
+        None => println!("last run: none"),
+    }
+    if let Some(patch_at) = check.latest_patch_at {
+        println!("latest patch at: {}", patch_at.to_rfc3339());
+    }
+
+    let advice = match check.freshness {
+        ProofFreshness::FreshPass => "safe to skip re-running",
+        ProofFreshness::Stale => "stale — re-run before trusting",
+        ProofFreshness::Failing => "failing — fix and re-run",
+        ProofFreshness::NeverRun => "never run — run it",
+    };
+    println!("advice: {advice}");
 }
 
 fn print_proof_state(proof: &ProofState) {
