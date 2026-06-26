@@ -92,3 +92,59 @@ pub struct SearchHit {
     pub event: Event,
     pub snippet: String,
 }
+
+/// Token spend for a single event kind, read from event `metadata.tokens`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KindTokens {
+    pub kind: EventKind,
+    pub input: u64,
+    pub output: u64,
+}
+
+/// Aggregated token spend for a task — the basis for measuring savings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub task_id: Option<Uuid>,
+    pub input: u64,
+    pub output: u64,
+    pub by_kind: Vec<KindTokens>,
+}
+
+/// Whether a file still matches the digest recorded at its last `FileRead`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileChangeStatus {
+    /// Digest matches the last recorded read — safe to skip re-reading.
+    Unchanged,
+    /// Digest differs from the last recorded read.
+    Changed,
+    /// No prior read recorded for this path.
+    NeverRead,
+    /// A read exists but no digest was supplied to compare against.
+    Unknown,
+}
+
+impl FileChangeStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unchanged => "unchanged",
+            Self::Changed => "changed",
+            Self::NeverRead => "never-read",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for FileChangeStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileCheck {
+    pub path: String,
+    pub status: FileChangeStatus,
+    pub last_digest: Option<String>,
+    pub last_read_at: Option<DateTime<Utc>>,
+}

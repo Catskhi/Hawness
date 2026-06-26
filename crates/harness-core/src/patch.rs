@@ -34,6 +34,18 @@ pub struct PatchRecord {
     pub created_at: DateTime<Utc>,
 }
 
+/// Aggregated edit activity for a single file across recorded patches.
+///
+/// Used by the file heatmap to tell an agent where the work is concentrated
+/// without re-scanning the tree.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileStat {
+    pub path: String,
+    pub edits: u64,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
 pub fn parse_git_numstat(input: &str) -> Result<Vec<NewPatchFile>, String> {
     input
         .lines()
